@@ -1,3 +1,8 @@
+resource "random_password" "admin" {
+  length           = 20
+  override_special = "_-"
+}
+
 resource "aws_vpc" "openwebui" {
   cidr_block           = "10.0.0.0/16"
   enable_dns_hostnames = true
@@ -11,7 +16,7 @@ resource "aws_subnet" "openwebui" {
   vpc_id                  = aws_vpc.openwebui.id
   cidr_block              = cidrsubnet(aws_vpc.openwebui.cidr_block, 4, 1)
   map_public_ip_on_launch = false
-  availability_zone       = "us-west-2a"
+  availability_zone       = "${var.region}a"
   tags = {
     Name = "openwebui-subnet"
   }
@@ -46,19 +51,13 @@ resource "aws_security_group" "openwebui" {
     from_port   = 22
     to_port     = 22
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = [var.allowed_cidr]
   }
   ingress {
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-  ingress {
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = [var.allowed_cidr]
   }
   egress {
     from_port   = 0
@@ -72,8 +71,8 @@ resource "aws_security_group" "openwebui" {
 }
 
 resource "aws_key_pair" "openwebui" {
-  key_name   = "deployer-key"
-  public_key = file("C:/Users/zakar/.ssh/id_rsa.pub")
+  key_name   = "openwebui-key"
+  public_key = file(pathexpand(var.ssh_public_key_path))
   tags = {
     Name = "openwebui_ssh_key"
   }
@@ -81,10 +80,10 @@ resource "aws_key_pair" "openwebui" {
 
 data "aws_ami" "ubuntu" {
   most_recent = true
-  owners      = ["136693071363"]
+  owners      = ["099720109477"]
   filter {
     name   = "name"
-    values = ["debian-11-amd64-*"]
+    values = ["ubuntu/images/hvm-ssd/ubuntu-jammy-22.04-amd64-server-*"]
   }
   filter {
     name   = "virtualization-type"
@@ -94,21 +93,16 @@ data "aws_ami" "ubuntu" {
 
 # Allocate a new Elastic IP
 resource "aws_eip" "openwebui" {
-  vpc = true
+  domain = "vpc"
   tags = {
     Name = "openwebui_eip"
-  }
-  lifecycle {
-    prevent_destroy = true
   }
 }
 
 
-
-
 resource "aws_instance" "openwebui" {
   ami                         = data.aws_ami.ubuntu.id
-  instance_type               = "t3.xlarge"
+  instance_type               = var.instance_type
   subnet_id                   = aws_subnet.openwebui.id
   vpc_security_group_ids      = [aws_security_group.openwebui.id]
   key_name                    = aws_key_pair.openwebui.key_name
@@ -118,12 +112,22 @@ resource "aws_instance" "openwebui" {
     Name = "openwebui_server_instance"
   }
 
-  user_data = file("${path.module}/scripts/provision_basic.sh")
+  user_data = templatefile("${path.module}/scripts/provision.sh", {
+    admin_email    = var.admin_email
+    admin_password = random_password.admin.result
+  })
 
   root_block_device {
     volume_size = 64
     volume_type = "gp3"
+    encrypted   = true
   }
+
+  metadata_options {
+    http_tokens = "required"
+  }
+
+  depends_on = [aws_route_table_association.openwebui]
 }
 
 # Associate it with your instance
@@ -139,7 +143,7 @@ resource "terracurl_request" "openwebui" {
 
   depends_on     = [aws_eip_association.openwebui]
   response_codes = [200]
-  max_retry      = 60
+  max_retry      = 120
   retry_interval = 10
 
 }
